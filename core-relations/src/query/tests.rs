@@ -205,6 +205,68 @@ fn table_rows(db: &Database, table: TableId) -> Vec<Vec<crate::Value>> {
     rows
 }
 
+/// A variant is left out exactly when no row it is restricted to has the atom's
+/// constants, also once the table's row ids have changed.
+#[test]
+fn seminaive_variant_needs_a_new_row_with_the_constants_of_its_atom() {
+    let mut db = Database::default();
+    let table = add_table(&mut db, 2);
+    let output = output_table(&mut db, 1);
+    let (cached, atom) = {
+        let mut builder = db.new_rule_set();
+        let mut query = builder.new_rule();
+        let x = query.new_var();
+        let ts = query.new_var();
+        let atom = query
+            .add_atom(table, &[x.into(), v(1).into(), ts.into()], &[])
+            .unwrap();
+        let mut rule = query.build();
+        rule.insert(output, &[x.into()]).unwrap();
+        let id = rule.build_with_description("constant-delta");
+        (builder.build().build_cached_plan(id), atom)
+    };
+    let since = |ts| Constraint::GeConst {
+        col: ColumnId::new(2),
+        val: v(ts),
+    };
+    let before = |ts| Constraint::LtConst {
+        col: ColumnId::new(2),
+        val: v(ts),
+    };
+    // Rows are `(i, i % 2, i)`, so the rows with constant 1 are the odd ones.
+    let check = |db: &mut Database, constraint: Constraint, expected: bool| {
+        let mut builder = db.new_rule_set();
+        let added = builder.add_rule_from_cached_plan(&cached, &[(atom, constraint.clone())]);
+        assert_eq!(added.is_some(), expected, "{constraint:?}");
+        assert_eq!(builder.build().plans.len(), usize::from(expected));
+    };
+    check(&mut db, since(11), true);
+    check(&mut db, since(12), false);
+    check(&mut db, before(1), false);
+    check(&mut db, before(2), true);
+
+    let insert = |db: &mut Database, rows: &[[usize; 3]]| {
+        let mut buffer = db.new_buffer(table);
+        for row in rows {
+            buffer.stage_insert(&row.map(v));
+        }
+        drop(buffer);
+        db.merge_all();
+    };
+    // New rows, but none with the constant.
+    insert(&mut db, &[[12, 0, 12], [13, 5, 13]]);
+    check(&mut db, since(12), false);
+    insert(&mut db, &[[14, 1, 14]]);
+    check(&mut db, since(12), true);
+    check(&mut db, since(15), false);
+
+    db.clear_table(table);
+    check(&mut db, since(0), false);
+    insert(&mut db, &[[0, 0, 20], [1, 1, 21], [2, 0, 22]]);
+    check(&mut db, since(20), true);
+    check(&mut db, since(22), false);
+}
+
 #[test]
 fn cached_seminaive_variants_share_base_headers_and_produce_correct_rows() {
     let mut db = Database::default();
