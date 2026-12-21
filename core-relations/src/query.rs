@@ -14,10 +14,11 @@ use crate::{
     action::{Instr, QueryEntry, WriteVal},
     common::HashMap,
     free_join::{
-        ActionId, AtomId, Database, ProcessedConstraints, SubAtom, TableId, TableInfo, VarInfo,
-        Variable,
+        ActionId, AtomId, Database, HashColumnIndex, ProcessedConstraints, SubAtom, TableId,
+        TableInfo, VarInfo, Variable, get_column_index_from_tableinfo,
         plan::{JoinHeader, Plan, PlanStrategy, SharedHeaderSubset},
     },
+    offsets::{Subset, SubsetRef},
     pool::{Pooled, with_pool_set},
     table_spec::{ColumnId, Constraint},
 };
@@ -101,6 +102,9 @@ pub struct RuleSetBuilder<'outer> {
     /// until it is consumed; the next ruleset rechecks the database after merge.
     /// Constraint order is preserved, and atom ids deliberately are not keys.
     header_cache: DenseIdMap<TableId, HashMap<Vec<Constraint>, Option<CachedHeaderConstraints>>>,
+    /// The column indexes [`RuleSetBuilder::excludes`] has used, refreshed. Valid
+    /// for as long as `header_cache` is.
+    constant_indexes: DenseIdMap<TableId, SmallVec<[(ColumnId, HashColumnIndex); 2]>>,
 }
 
 struct CachedHeaderConstraints {
@@ -124,6 +128,7 @@ impl<'outer> RuleSetBuilder<'outer> {
             rule_set: Default::default(),
             db,
             header_cache: Default::default(),
+            constant_indexes: Default::default(),
         }
     }
 
@@ -151,6 +156,53 @@ impl<'outer> RuleSetBuilder<'outer> {
                 no_decomp: false,
             },
         }
+    }
+
+    /// Whether no row of `atom`'s table satisfies both `constraint` and the
+    /// constants of `atom`. `false` if that takes more than index lookups to tell.
+    ///
+    /// Each constraint of an atom becomes a header of its own, and headers are only
+    /// intersected when the plan runs. Many rules can share a table and differ in a
+    /// constant, so new rows in the table are often new to only a few of them. This
+    /// finds that out before a plan is assembled.
+    fn excludes(&mut self, atom: &Atom, constraint: &Constraint) -> bool {
+        let info = &self.db.tables[atom.table];
+        let Some(Subset::Dense(range)) = info.table.fast_subset(constraint) else {
+            return false;
+        };
+        if range.size() == 0 {
+            return true;
+        }
+        let indexes = self
+            .constant_indexes
+            .get_or_insert(atom.table, SmallVec::new);
+        atom.constraints.fast.iter().any(|c| {
+            let Constraint::EqConst { col, val } = c else {
+                return false;
+            };
+            // Answered from the sort order, without an index.
+            if info.table.fast_subset(c).is_some() {
+                return false;
+            }
+            let i = match indexes.iter().position(|(c, _)| c == col) {
+                Some(i) => i,
+                None => {
+                    // `process_constraints` made `c` fast by building this index.
+                    let index = get_column_index_from_tableinfo(info, *col, &[]);
+                    indexes.push((*col, index));
+                    indexes.len() - 1
+                }
+            };
+            let index = indexes[i].1.get().expect("index was just refreshed");
+            match index.get_subset(val) {
+                None => true,
+                Some(SubsetRef::Dense(rows)) => rows.end <= range.start || range.end <= rows.start,
+                Some(SubsetRef::Sparse(rows)) => {
+                    let next = rows.binary_search_by_id(range.start);
+                    rows.inner().get(next).is_none_or(|row| *row >= range.end)
+                }
+            }
+        })
     }
 
     fn reprocess_constraints(
@@ -273,13 +325,21 @@ impl<'outer> RuleSetBuilder<'outer> {
     /// The primary use-case is seminaive evaluation: an egglog rule is compiled
     /// once into a [`CachedPlan`] and then added to a fresh [`RuleSet`] each
     /// iteration with timestamp constraints (e.g. `GeConst` on the focus atom)
-    /// that select only new tuples. If no new tuples exist for an atom, the
-    /// `None` return allows the caller to skip that variant entirely.
+    /// that select only new tuples. If no new tuples exist for an atom, or none
+    /// with the atom's constants, the `None` return allows the caller to skip that
+    /// variant entirely.
     pub fn add_rule_from_cached_plan(
         &mut self,
         cached: &CachedPlan,
         extra_constraints: &[(AtomId, Constraint)],
     ) -> Option<RuleId> {
+        let atoms = cached.plan.atoms();
+        if extra_constraints
+            .iter()
+            .any(|(atom, c)| self.excludes(&atoms[*atom], c))
+        {
+            return None;
+        }
         // Peek at the action_id without allocating it yet, so we don't break
         // the rules<->actions bijection if the query turns out to be empty.
         let action_id = self.rule_set.actions.next_id();
