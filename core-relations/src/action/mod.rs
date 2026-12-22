@@ -149,6 +149,20 @@ impl Bindings {
             var_offsets: DenseIdMap::new(),
         }
     }
+    /// The values of `used_vars` in all of `matches`.
+    pub(crate) fn of_matches(matches: &crate::query::Matches, used_vars: &[Variable]) -> Self {
+        let mut res = Bindings::new(matches.n);
+        res.matches = matches.n;
+        for var in used_vars {
+            let start = res.data.len();
+            assert!(var.index() < matches.n_vars, "{var:?} is not in the query");
+            let column = matches.vals[var.index()..].iter().step_by(matches.n_vars);
+            res.data.extend(column.copied());
+            res.var_offsets.insert(*var, start);
+        }
+        res.assert_invariant();
+        res
+    }
     fn assert_invariant(&self) {
         #[cfg(debug_assertions)]
         {

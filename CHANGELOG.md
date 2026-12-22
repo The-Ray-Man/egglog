@@ -2,6 +2,8 @@
 
 ## [Unreleased] - ReleaseDate
 
+- A rule variant with few matches runs without a plan. The search that looks for a match before a plan is assembled now goes on to find all of them, and if it gets to the end, only the action of the rule is left to run. The run report has no plan for such a variant, and may count more matches when a variable is used only once. Variants whose atom has constants that no new row has are skipped before the search.
+- Rebuilding stops after a pass over the tables that made no new union, instead of after one that changed no row, unless a merge function looks up other tables.
 - Seminaive evaluation looks for a match of a rule variant with a short search over the column indexes, before it plans the rule or assembles a plan for the variant. A variant without a match is skipped. Previously this only happened when one of its atoms had no rows. Clones of an `EGraph` also share the plans of their common rules when those are built after cloning. This helps programs with many rules of which few match in an iteration, and programs that clone e-graphs often.
 - Add an interactive proof viewer (`proof-viewer/egglog-proof-viewer.mjs`, also available as `egglog::proof::VIEWER_JS`), a dependency-free ES module that renders the output of `prove` with an optional custom term renderer. The CLI's `--visualize-proofs <dir>` (`-P`) writes each proof to a standalone page in `<dir>`.
 - **Breaking (CLI):** `--to-json`, `--to-dot`, and `--to-svg` now write the whole e-graph by default. `--max-functions` and `--max-calls-per-function` previously defaulted to 40 and silently truncated all three outputs; they are now unset by default and limit all three when passed. Pass `--max-functions 40 --max-calls-per-function 40` for the old behavior (#1049).

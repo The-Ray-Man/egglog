@@ -1,10 +1,12 @@
-//! Deciding that a query has no match before a plan is assembled for it.
+//! Answering a query without a plan when it has few matches or none.
 //!
 //! Seminaive evaluation runs one variant of a rule per atom, restricted to the
 //! new rows of that atom, and most variants match nothing. A plan pays for its
 //! headers, its indexes and its execution state before it finds that out, which
-//! is far more than the few rows involved are worth. [`MatchSearch`] looks for one
-//! match directly, by backtracking over the column indexes of the tables.
+//! is far more than the few rows involved are worth. [`MatchSearch`] looks for the
+//! matches directly, by backtracking over the column indexes of the tables. If it
+//! gets through all of them within its budget, the query is answered: only the
+//! action of the rule is left to run ([`RuleSetBuilder::add_matches`]).
 
 use std::ops::ControlFlow;
 
@@ -27,12 +29,12 @@ mod tests;
 /// How many rows a search visits before it gives up and leaves the query to its
 /// plan. This affects time only, never which matches are found.
 ///
-/// To find nothing, a search has to go through every partial match, and there can be
+/// To find all matches, a search has to go through every partial match, and there can be
 /// far more of them than the plan's join needs to look at. So a search may only
 /// spend about what it can save. To assemble a plan and run it on a single row takes
 /// 10 us, and to visit a row, with the index lookups that follow, 0.3 us. With this
 /// limit a search in vain costs about as much as two plans, however large the tables
-/// are, and nearly all variants without a match are found well within it.
+/// are, and it gets to the end for nearly all variants with few matches or none.
 const ROW_BUDGET: usize = 64;
 
 /// The column indexes searches have used, refreshed. Valid while no table changes.
@@ -96,58 +98,141 @@ impl QueryShape {
         QueryShape { atoms, n_vars }
     }
 
-    fn may_match(
+    fn search(
         &self,
         db: &Database,
         indexes: &mut ColumnIndexes,
         extra: &[(usize, Constraint)],
         row_budget: usize,
-    ) -> bool {
+    ) -> Search {
         let mut search = MatchSearch {
             db,
             indexes,
             atoms: SmallVec::new(),
             bindings: SmallVec::from_elem(None, self.n_vars),
             rows_left: row_budget,
+            exact: true,
+            matches: Matches::default(),
         };
         for (i, atom) in self.atoms.iter().enumerate() {
             let extra = extra.iter().filter(|(a, _)| *a == i).map(|(_, c)| c);
             if search.add_atom(atom, extra).is_none() {
-                return false;
+                return Search::Empty;
             }
         }
-        search.complete(0).is_break()
+        if search.complete(0).is_break() {
+            Search::Unfinished
+        } else if search.matches.n == 0 {
+            Search::Empty
+        } else if search.exact {
+            Search::All(search.matches)
+        } else {
+            Search::Unfinished
+        }
     }
 }
 
+/// What [`RuleSetBuilder::search`] found out about a query.
+pub enum Search {
+    /// It has no match.
+    Empty,
+    /// These are all its matches.
+    All(Matches),
+    /// Nothing for certain. The query needs a plan.
+    Unfinished,
+}
+
+/// Matches of a [`QueryShape`], one for every choice of rows that agree.
+#[derive(Default)]
+pub struct Matches {
+    pub(crate) n: usize,
+    /// How many values there are for each match.
+    pub(crate) n_vars: usize,
+    /// For one match after the other, the value of every variable by its index, stale
+    /// for a variable that no atom has.
+    pub(crate) vals: Vec<Value>,
+}
+
 impl RuleSetBuilder<'_> {
-    /// Whether `table` may have a row that satisfies `constraint`. `false` is exact,
-    /// and `true` if the sort order of the table does not tell.
+    /// Whether the table of the atom of `query` at `position` may have a row that
+    /// satisfies `constraint` and has the constants of the atom, each looked at on its
+    /// own. `false` is exact.
     ///
-    /// Cheaper than [`RuleSetBuilder::may_match`], for a constraint that many queries
-    /// add: the answer to the last one on each table is kept.
-    pub fn may_have_row(&mut self, table: TableId, constraint: &Constraint) -> bool {
-        if let Some((last, answer)) = self.last_row_check.get(table)
-            && last == constraint
-        {
-            return *answer;
+    /// Cheaper than [`RuleSetBuilder::search`], for a constraint that many queries
+    /// add: the rows with the last one on each table, and the values in their columns,
+    /// are kept.
+    pub fn may_have_row(
+        &mut self,
+        query: &QueryShape,
+        position: usize,
+        constraint: &Constraint,
+    ) -> bool {
+        let atom = &query.atoms[position];
+        let info = &self.db.tables[atom.table];
+        let new = self.last_row_check.get(atom.table);
+        if new.is_none_or(|new| new.constraint != *constraint) {
+            let range = info.table.fast_subset(constraint);
+            let few = match (&range, info.table.as_any().is::<SortedWritesTable>()) {
+                (Some(Subset::Dense(rows)), true) if rows.size() <= ROW_BUDGET => Some(*rows),
+                _ => None,
+            };
+            let new = NewRows {
+                constraint: constraint.clone(),
+                empty: range.is_some_and(|rows| rows.size() == 0),
+                few,
+                values: SmallVec::new(),
+            };
+            self.last_row_check.insert(atom.table, new);
         }
-        let rows = self.db.tables[table].table.fast_subset(constraint);
-        let answer = rows.is_none_or(|rows| rows.size() != 0);
-        self.last_row_check
-            .insert(table, (constraint.clone(), answer));
-        answer
+        let new = self.last_row_check.get_mut(atom.table).unwrap();
+        if new.empty {
+            return false;
+        }
+        let Some(rows) = new.few else { return true };
+        let table = info
+            .table
+            .as_any()
+            .downcast_ref::<SortedWritesTable>()
+            .unwrap();
+        atom.constants.iter().all(|c| {
+            let Constraint::EqConst { col, val } = c else {
+                return true;
+            };
+            let known = new.values.iter().position(|(c, _)| c == col);
+            let known = known.unwrap_or_else(|| {
+                let mut vals: Vec<Value> = (rows.start.index()..rows.end.index())
+                    .filter_map(|row| table.get_if(&[], RowId::from_usize(row)))
+                    .map(|row| row[col.index()])
+                    .collect();
+                vals.sort_unstable();
+                vals.dedup();
+                new.values.push((*col, vals));
+                new.values.len() - 1
+            });
+            new.values[known].1.binary_search(val).is_ok()
+        })
     }
 
-    /// Whether rows of the database, one for each atom of `query`, may agree with its
+    /// Look for all choices of a row for each atom of `query` that agree with its
     /// constants and variables and satisfy the `extra` constraints on the atoms at
-    /// those positions. `false` is exact.
+    /// those positions.
     ///
-    /// `true` may be wrong: the search has a budget, and it only looks at atoms over
-    /// a [`SortedWritesTable`], whose rows it can read by id.
-    pub fn may_match(&mut self, query: &QueryShape, extra: &[(usize, Constraint)]) -> bool {
-        query.may_match(self.db, &mut self.column_indexes, extra, ROW_BUDGET)
+    /// The search has a budget, and it only looks at atoms over a
+    /// [`SortedWritesTable`], whose rows it can read by id. So it may not finish.
+    pub fn search(&mut self, query: &QueryShape, extra: &[(usize, Constraint)]) -> Search {
+        query.search(self.db, &mut self.column_indexes, extra, ROW_BUDGET)
     }
+}
+
+/// The rows of a table that satisfy a constraint, for [`RuleSetBuilder::may_have_row`].
+pub(super) struct NewRows {
+    constraint: Constraint,
+    empty: bool,
+    /// Their range, if there are at most [`ROW_BUDGET`] and they can be read by id.
+    /// The values of more rows would take longer to collect than a search may run.
+    few: Option<OffsetRange>,
+    /// The values in the columns asked for so far, sorted.
+    values: SmallVec<[(ColumnId, Vec<Value>); 2]>,
 }
 
 struct MatchSearch<'a> {
@@ -158,6 +243,10 @@ struct MatchSearch<'a> {
     /// The values the chosen rows give the variables.
     bindings: SmallVec<[Option<Value>; 16]>,
     rows_left: usize,
+    /// Whether the search looks at all atoms and constraints of the query. If not, it can
+    /// find that there is no match, but not what the matches are.
+    exact: bool,
+    matches: Matches,
 }
 
 struct SearchAtom<'a> {
@@ -191,15 +280,22 @@ impl<'a> MatchSearch<'a> {
         let Some(table) = table.as_any().downcast_ref::<SortedWritesTable>() else {
             // Its rows cannot be read by id. Without the atom there can only be more
             // matches, so leave it out unless a constraint has no rows at all.
+            self.exact = false;
             let mut rows = extra.filter_map(|c| table.fast_subset(c));
             return rows.all(|rows| rows.size() != 0).then_some(());
         };
         let Subset::Dense(mut range) = table.all() else {
             unreachable!("all rows of a table are a range")
         };
-        for c in atom.constants.iter().chain(extra) {
+        for c in &atom.constants {
             if let Some(Subset::Dense(rows)) = table.fast_subset(c) {
                 range = intersect(range, rows)?;
+            }
+        }
+        for c in extra {
+            match table.fast_subset(c) {
+                Some(Subset::Dense(rows)) => range = intersect(range, rows)?,
+                _ => self.exact = false,
             }
         }
         if range.size() == 0 {
@@ -264,11 +360,15 @@ impl<'a> MatchSearch<'a> {
         best
     }
 
-    /// Look for rows for all atoms from `chosen` on that agree with the bindings.
-    /// Breaks at the first match, and when the budget is used up.
+    /// Record every choice of rows for the atoms from `chosen` on that agrees with the
+    /// bindings. Breaks when the budget is used up.
     fn complete(&mut self, chosen: usize) -> ControlFlow<()> {
         if chosen == self.atoms.len() {
-            return ControlFlow::Break(());
+            self.matches.n += 1;
+            self.matches.n_vars = self.bindings.len();
+            let vals = self.bindings.iter().map(|v| v.unwrap_or(Value::stale()));
+            self.matches.vals.extend(vals);
+            return ControlFlow::Continue(());
         }
         let Some(Candidates { atom, key, .. }) = self.candidates(chosen) else {
             return ControlFlow::Continue(());

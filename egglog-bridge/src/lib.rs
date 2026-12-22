@@ -635,6 +635,7 @@ impl EGraph {
             nonincremental_rebuild_rule: RuleId::new(!0),
             default_val: default,
             can_subsume,
+            merge_reads_tables: !read_deps.is_empty(),
             name,
         });
         debug_assert_eq!(res, next_func_id);
@@ -815,6 +816,7 @@ impl EGraph {
             for (_, func) in self.funcs.iter() {
                 tables.push(func.table);
             }
+            let merges_read_tables = self.funcs.iter().any(|(_, f)| f.merge_reads_tables);
             loop {
                 // Order matters here: we need to rebuild containers first and then rebuild the
                 // tables. Why?
@@ -847,6 +849,7 @@ impl EGraph {
                 //
                 // Rebuilding containers first will find that v3 and v2 are equal, and the rest of
                 // the rules can proceed.
+                let unions = self.db.get_table(self.uf_table).len();
                 let container_rebuild = self.db.rebuild_containers(self.uf_table);
                 let next_ts = self.next_ts().to_value();
                 let table_rebuild = self.db.apply_rebuild(self.uf_table, &tables, next_ts);
@@ -858,7 +861,13 @@ impl EGraph {
                     .db
                     .refresh_rows_for_values(&tables, &dirty_ids, next_ts);
                 self.inc_ts();
-                if !table_rebuild && !refreshed_rows && !container_rebuild.changed() {
+                // This pass brought all rows up to date with the unions from before it, so a
+                // row can only be stale if there has been a new union since. The exception
+                // is a merge function that looked up another table, which may not have
+                // merged its rebuilt rows yet.
+                let settled =
+                    !merges_read_tables && self.db.get_table(self.uf_table).len() == unions;
+                if (settled || !table_rebuild) && !refreshed_rows && !container_rebuild.changed() {
                     break;
                 }
             }
@@ -1204,6 +1213,8 @@ struct FunctionInfo {
     nonincremental_rebuild_rule: RuleId,
     default_val: DefaultVal,
     can_subsume: bool,
+    /// Whether the merge function looks up other tables.
+    merge_reads_tables: bool,
     name: Arc<str>,
 }
 
@@ -1734,7 +1745,8 @@ fn run_rules_impl(
     report_level: ReportLevel,
     context: ExternalContext<'_>,
 ) -> Result<RuleSetReport> {
-    // Most variants have no match. Find those first, to only plan and assemble the rest.
+    // Most variants have few matches or none. Find those first, to only assemble a plan
+    // for the rest.
     let mut live = Vec::new();
     let mut rsb = db.new_rule_set();
     for rule in rules {
@@ -1766,8 +1778,8 @@ fn run_rules_impl(
         return Err(e);
     }
     let mut rsb = db.new_rule_set();
-    for (rule, _, variants) in &live {
-        let cached_plan = rule_info[*rule].cached_plan.get().unwrap();
+    for (rule, _, variants) in live {
+        let cached_plan = rule_info[rule].cached_plan.get().unwrap();
         cached_plan.add_variants(&mut rsb, variants);
     }
     let ruleset = rsb.build();

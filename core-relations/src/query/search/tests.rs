@@ -3,9 +3,10 @@ use std::iter;
 use egglog_reports::ReportLevel;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 
-use super::{ColumnIndexes, QueryShape, ROW_BUDGET};
+use super::{ColumnIndexes, QueryShape, ROW_BUDGET, Search};
 use crate::{
     action::QueryEntry,
+    common::Value,
     free_join::{AtomId, Database, TableId, Variable},
     numeric_id::NumericId,
     query::CachedPlan,
@@ -64,15 +65,27 @@ enum Col {
 }
 use Col::{Any, Const, Var};
 
-/// A query over some atoms, as a shape and as the plan of a rule without effects.
+/// A query over some atoms, as a shape and as the plan of a rule.
 struct Planned {
     shape: QueryShape,
     plan: CachedPlan,
     atoms: Vec<AtomId>,
+    /// Where the rule puts the values of `Var(0)` to `Var(3)`, 0 for one it does not have.
+    out: TableId,
 }
 
 impl Planned {
     fn new(db: &mut Database, atoms: &[(TableId, Vec<Col>)]) -> Self {
+        let out = db.add_table(
+            SortedWritesTable::new(4, 5, ColumnId::new(4), vec![], Box::new(|_, _, _, _| false)),
+            iter::empty(),
+            iter::empty(),
+        );
+        let has = |i| {
+            let mut cols = atoms.iter().flat_map(|(_, cols)| cols);
+            cols.any(|col| matches!(col, Var(j) if *j == i))
+        };
+        let has = [0, 1, 2, 3].map(has);
         let mut builder = db.new_rule_set();
         let mut query = builder.new_rule();
         let vars: Vec<Variable> = (0..8).map(|_| query.new_var()).collect();
@@ -91,11 +104,18 @@ impl Planned {
             .iter()
             .map(|(table, entries)| query.add_atom(*table, entries, &[]).unwrap())
             .collect();
-        let id = query.build().build_with_description("query");
+        let mut row = [QueryEntry::Const(v(0)); 5];
+        for i in (0..4).filter(|i| has[*i]) {
+            row[i] = vars[i].into();
+        }
+        let mut rule = query.build();
+        rule.insert(out, &row).unwrap();
+        let id = rule.build_with_description("query");
         Planned {
             shape: QueryShape::new(atoms),
             plan: builder.build().build_cached_plan(id),
             atoms: ids,
+            out,
         }
     }
 
@@ -112,14 +132,49 @@ impl Planned {
             .num_matches("query")
     }
 
-    fn may_match(&self, db: &Database, extra: &[(usize, Constraint)], row_budget: usize) -> bool {
+    fn search(&self, db: &Database, extra: &[(usize, Constraint)], row_budget: usize) -> Search {
         let indexes = &mut ColumnIndexes::default();
-        self.shape.may_match(db, indexes, extra, row_budget)
+        self.shape.search(db, indexes, extra, row_budget)
+    }
+
+    fn may_match(&self, db: &Database, extra: &[(usize, Constraint)], row_budget: usize) -> bool {
+        !matches!(self.search(db, extra, row_budget), Search::Empty)
+    }
+
+    /// The rows that the rule adds to its output, once run with the plan and once with the
+    /// matches of a search, which has to finish.
+    fn outputs(&self, db: &Database, extra: &[(usize, Constraint)]) -> [Vec<Vec<Value>>; 2] {
+        let planned: Vec<_> = extra
+            .iter()
+            .map(|(atom, c)| (self.atoms[*atom], c.clone()))
+            .collect();
+        [false, true].map(|by_search| {
+            let mut db = db.clone();
+            // `matches` may have run the rule already.
+            db.clear_table(self.out);
+            let mut builder = db.new_rule_set();
+            if by_search {
+                match self.search(builder.db, extra, usize::MAX) {
+                    Search::Empty => {}
+                    Search::All(matches) => builder.add_matches(&self.plan, matches),
+                    Search::Unfinished => panic!("a search without a limit gave up"),
+                }
+            } else {
+                builder.add_rule_from_cached_plan(&self.plan, &planned);
+            }
+            let rules = builder.build();
+            db.run_rule_set(&rules, ReportLevel::TimeOnly, None);
+            let out = db.get_table(self.out);
+            let rows = out.scan(out.all().as_ref());
+            let mut rows: Vec<_> = rows.iter().map(|(_, row)| row.to_vec()).collect();
+            rows.sort_unstable();
+            rows
+        })
     }
 }
 
-/// Random joins over tables with stale rows. Without a limit the search agrees with
-/// the plan, and with any limit it never rejects a query that has a match.
+/// Random joins over tables with stale rows. Without a limit the search finds the same
+/// matches as the plan, and with any limit it never rejects a query that has one.
 #[test]
 fn search_agrees_with_the_plan() {
     let mut rng = StdRng::seed_from_u64(11);
@@ -176,6 +231,14 @@ fn search_agrees_with_the_plan() {
                 let expected = query.matches(&mut db, &extra) > 0;
                 let found = query.may_match(&db, &extra, usize::MAX);
                 assert_eq!(found, expected, "{atoms:?} {extra:?}");
+                let [by_plan, by_search] = query.outputs(&db, &extra);
+                assert_eq!(by_plan, by_search, "{atoms:?} {extra:?}");
+                assert_eq!(by_plan.is_empty(), !expected);
+                if let Some((focus, new)) = extra.first() {
+                    let mut builder = db.new_rule_set();
+                    let may = builder.may_have_row(&query.shape, *focus, new);
+                    assert!(may || !expected, "{atoms:?} {extra:?}");
+                }
                 for budget in [0, 1, 3, 10] {
                     let may = query.may_match(&db, &extra, budget);
                     assert!(may || !expected, "{atoms:?} {extra:?} {budget}");
@@ -234,6 +297,9 @@ fn atoms_over_other_tables_do_not_reject() {
             let (col, val) = (ColumnId::new(2), v(ts));
             [(0, Constraint::GeConst { col, val })]
         };
+        // What it finds is no match, as an atom is missing.
+        let found = query.search(&db, &new(0), ROW_BUDGET);
+        assert!(!matches!(found, Search::All(_)));
         assert_eq!(query.may_match(&db, &new(0), ROW_BUDGET), expected);
         assert_eq!(query.matches(&mut db, &new(0)), usize::from(expected));
         assert!(!query.may_match(&db, &new(1), ROW_BUDGET));

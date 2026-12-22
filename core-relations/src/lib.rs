@@ -37,7 +37,8 @@ pub use hash_index::bench_support;
 pub use offsets::{OffsetRange, RowId, Subset, SubsetRef};
 pub use pool::{Pool, PoolSet, Pooled};
 pub use query::{
-    CachedPlan, QueryBuilder, QueryError, QueryShape, RuleBuilder, RuleId, RuleSet, RuleSetBuilder,
+    CachedPlan, Matches, QueryBuilder, QueryError, QueryShape, RuleBuilder, RuleId, RuleSet,
+    RuleSetBuilder, Search,
 };
 pub use row_buffer::TaggedRowBuffer;
 pub use table::{MergeFn, SortedWritesTable};
