@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::core_relations;
 use crate::core_relations::{
-    ColumnId, Constraint, CounterId, ExternalFunctionId, PlanStrategy, QueryBuilder,
+    ColumnId, Constraint, CounterId, ExternalFunctionId, PlanStrategy, QueryBuilder, QueryShape,
     RuleBuilder as CoreRuleBuilder, RuleSetBuilder, TableId, Value, WriteVal,
 };
 use crate::numeric_id::{DenseIdMap, NumericId, define_id};
@@ -295,8 +295,9 @@ impl RuleBuilder<'_> {
         let res = self.query.rule_id;
         let info = RuleInfo {
             last_run_at: Timestamp::new(0),
+            shape: Arc::new(self.query.shape()),
             query: Arc::new(self.query),
-            cached_plan: None,
+            cached_plan: Default::default(),
             desc: self.desc,
         };
         debug!("created rule {res:?} / {}", info.desc);
@@ -757,78 +758,90 @@ impl Query {
         Ok(CachedPlanInfo { plan, atom_mapping })
     }
 
-    /// Add rules to the [`RuleSetBuilder`] for the query specified by the [`CachedPlanInfo`].
-    ///
-    /// A [`CachedPlanInfo`] is a compiled RHS and partial LHS for an egglog rules. In order to
-    /// implement seminaive evaluation, we run several variants of this cached plan with different
-    /// constraints on the timestamps for different atoms. This rule handles building these
-    /// variants of the base plan and adding them to `rsb`.
-    pub(crate) fn add_rules_from_cached(
+    /// The atoms of this query, at the same positions.
+    fn shape(&self) -> QueryShape {
+        let atoms = self.atoms.iter().map(|(table, entries, _)| {
+            let entries: Vec<_> = entries
+                .iter()
+                .map(|entry| match entry {
+                    QueryEntry::Var(var) => {
+                        core_relations::Variable::from_usize(var.id.index()).into()
+                    }
+                    QueryEntry::Const { val, .. } => (*val).into(),
+                })
+                .collect();
+            (*table, entries)
+        });
+        QueryShape::new(atoms)
+    }
+
+    /// The variants of this query to run, given that it last ran at `mid_ts`: those
+    /// that seminaive evaluation asks for, less those found to have no match.
+    pub(crate) fn live_variants(
         &self,
         rsb: &mut RuleSetBuilder,
         mid_ts: Timestamp,
-        cached_plan: &CachedPlanInfo,
-    ) {
-        // For N atoms, we create N queries for seminaive evaluation. We can reuse the cached plan
-        // directly.
+        shape: &QueryShape,
+    ) -> SmallVec<[Variant; 1]> {
+        let mut live = SmallVec::new();
         if !self.seminaive || (self.atoms.is_empty() && mid_ts == Timestamp::new(0)) {
-            let _ = rsb.add_rule_from_cached_plan(&cached_plan.plan, &[]);
-            return;
+            if rsb.may_match(shape, &[]) {
+                live.push(Variant::new());
+            }
+            return live;
         }
-        if let Some(focus_atom) = self.sole_focus {
-            // There is a single "focus" atom that we will constrain to look at new values.
-            let (_, _, schema_info) = &self.atoms[focus_atom];
-            let ts_col = ColumnId::from_usize(schema_info.ts_col());
-            let _ = rsb.add_rule_from_cached_plan(
-                &cached_plan.plan,
-                &[(
-                    cached_plan.atom_mapping[focus_atom],
-                    Constraint::GeConst {
-                        col: ts_col,
-                        val: mid_ts.to_value(),
-                    },
-                )],
-            );
-            return;
-        }
-        // Use the cached plan atoms.len() times with different constraints on each atom.
-        // The semi-naive set of queries will generate N variants of the rule, each with a different "focus" atom that looks at new values only.
-        // For a query A x B x C, we will generate the following rules:
+        // The semi-naive set of queries has N variants of the rule, each with a different
+        // "focus" atom that looks at new values only. For a query A x B x C, we will
+        // generate the following variants:
         //
         //     A_new x B x C + A_old x B_new x C + A_old x B_old x C_new
         //
-        let mut constraints: Vec<(core_relations::AtomId, Constraint)> =
-            Vec::with_capacity(self.atoms.len());
-        'outer: for focus_atom in 0..self.atoms.len() {
-            constraints.clear();
-            // start with the focus atom since `add_rule_from_cached_plan` will apply the
-            // constraints in order, and the focus atom may have an empty delta, which
-            // will let it bail early.
-            {
-                let (_, _, schema_info) = &self.atoms[focus_atom];
-                let ts_col = ColumnId::from_usize(schema_info.ts_col());
-                constraints.push((
-                    cached_plan.atom_mapping[focus_atom],
-                    Constraint::GeConst {
-                        col: ts_col,
-                        val: mid_ts.to_value(),
-                    },
-                ))
+        // Nothing is old to a rule that has not run, so only the first one is left then.
+        let foci = match self.sole_focus {
+            Some(focus) => focus..focus + 1,
+            None if mid_ts == Timestamp::new(0) => 0..1,
+            None => 0..self.atoms.len(),
+        };
+        let val = mid_ts.to_value();
+        let ts_col = |atom: usize| ColumnId::from_usize(self.atoms[atom].2.ts_col());
+        for focus in foci {
+            let col = ts_col(focus);
+            let new = Constraint::GeConst { col, val };
+            // Most of the time, there is nothing new in the whole table.
+            if !rsb.may_have_row(self.atoms[focus].0, &new) {
+                continue;
             }
-            for (i, (_, _, schema_info)) in self.atoms[0..focus_atom].iter().enumerate() {
-                if mid_ts == Timestamp::new(0) {
-                    continue 'outer;
-                }
-                let ts_col = ColumnId::from_usize(schema_info.ts_col());
-                constraints.push((
-                    cached_plan.atom_mapping[i],
-                    Constraint::LtConst {
-                        col: ts_col,
-                        val: mid_ts.to_value(),
-                    },
-                ));
+            let mut variant = Variant::new();
+            variant.push((focus, new));
+            if self.sole_focus.is_none() {
+                variant.extend((0..focus).map(|atom| {
+                    let col = ts_col(atom);
+                    (atom, Constraint::LtConst { col, val })
+                }));
             }
-            let _ = rsb.add_rule_from_cached_plan(&cached_plan.plan, &constraints);
+            if rsb.may_match(shape, &variant) {
+                live.push(variant);
+            }
+        }
+        live
+    }
+}
+
+/// The constraints that a variant of a query adds, each to the atom at that position.
+pub(crate) type Variant = SmallVec<[(usize, Constraint); 2]>;
+
+impl CachedPlanInfo {
+    /// Add `variants` of the planned query to `rsb`.
+    ///
+    /// A [`CachedPlanInfo`] is a compiled RHS and partial LHS for an egglog rule. All
+    /// variants of the rule reuse it and only differ in the constraints on top.
+    pub(crate) fn add_variants(&self, rsb: &mut RuleSetBuilder, variants: &[Variant]) {
+        for variant in variants {
+            let constraints: SmallVec<[_; 2]> = variant
+                .iter()
+                .map(|(atom, constraint)| (self.atom_mapping[*atom], constraint.clone()))
+                .collect();
+            let _ = rsb.add_rule_from_cached_plan(&self.plan, &constraints);
         }
     }
 }

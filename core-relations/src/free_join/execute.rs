@@ -175,6 +175,11 @@ impl Database {
         if rule_set.plans.is_empty() {
             return RuleSetReport::default();
         }
+        for (plan, _, _) in rule_set.plans.values() {
+            for (_, atom) in plan.atoms().iter() {
+                self.tables[atom.table].fix_families();
+            }
+        }
         let match_counter = Arc::new(MatchCounter::new(rule_set.actions.n_ids()));
         // Every packed trie node of this run lives in one arena. Nodes below a
         // shared root are published to every plan, so they must outlive the

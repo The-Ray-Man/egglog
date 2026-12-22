@@ -2,7 +2,7 @@
 
 ## [Unreleased] - ReleaseDate
 
-- Seminaive evaluation skips a rule variant when none of the rows it is restricted to has the constants of the rule's atom, before assembling a plan for it. Previously it only did so when there were no such rows in the whole table. This helps programs where many rules match on one table and differ in a constant.
+- Seminaive evaluation looks for a match of a rule variant with a short search over the column indexes, before it plans the rule or assembles a plan for the variant. A variant without a match is skipped. Previously this only happened when one of its atoms had no rows. Clones of an `EGraph` also share the plans of their common rules when those are built after cloning. This helps programs with many rules of which few match in an iteration, and programs that clone e-graphs often.
 - Add an interactive proof viewer (`proof-viewer/egglog-proof-viewer.mjs`, also available as `egglog::proof::VIEWER_JS`), a dependency-free ES module that renders the output of `prove` with an optional custom term renderer. The CLI's `--visualize-proofs <dir>` (`-P`) writes each proof to a standalone page in `<dir>`.
 - **Breaking (CLI):** `--to-json`, `--to-dot`, and `--to-svg` now write the whole e-graph by default. `--max-functions` and `--max-calls-per-function` previously defaulted to 40 and silently truncated all three outputs; they are now unset by default and limit all three when passed. Pass `--max-functions 40 --max-calls-per-function 40` for the old behavior (#1049).
 - Reuse persistent join indexes for fast predicates such as `subsumed = false`. Filtered indexes refresh incrementally when tables change, while seminaive timestamp bounds remain per-query filters.

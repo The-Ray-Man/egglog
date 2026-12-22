@@ -205,26 +205,14 @@ fn table_rows(db: &Database, table: TableId) -> Vec<Vec<crate::Value>> {
     rows
 }
 
-/// A variant is left out exactly when no row it is restricted to has the atom's
+/// A query may match exactly when a row it is restricted to has the atom's
 /// constants, also once the table's row ids have changed.
 #[test]
-fn seminaive_variant_needs_a_new_row_with_the_constants_of_its_atom() {
+fn may_match_needs_a_new_row_with_the_constants_of_its_atom() {
     let mut db = Database::default();
     let table = add_table(&mut db, 2);
-    let output = output_table(&mut db, 1);
-    let (cached, atom) = {
-        let mut builder = db.new_rule_set();
-        let mut query = builder.new_rule();
-        let x = query.new_var();
-        let ts = query.new_var();
-        let atom = query
-            .add_atom(table, &[x.into(), v(1).into(), ts.into()], &[])
-            .unwrap();
-        let mut rule = query.build();
-        rule.insert(output, &[x.into()]).unwrap();
-        let id = rule.build_with_description("constant-delta");
-        (builder.build().build_cached_plan(id), atom)
-    };
+    let [x, ts] = [0, 1].map(|i| Variable::from_usize(i).into());
+    let query = QueryShape::new([(table, vec![x, v(1).into(), ts])]);
     let since = |ts| Constraint::GeConst {
         col: ColumnId::new(2),
         val: v(ts),
@@ -235,10 +223,10 @@ fn seminaive_variant_needs_a_new_row_with_the_constants_of_its_atom() {
     };
     // Rows are `(i, i % 2, i)`, so the rows with constant 1 are the odd ones.
     let check = |db: &mut Database, constraint: Constraint, expected: bool| {
-        let mut builder = db.new_rule_set();
-        let added = builder.add_rule_from_cached_plan(&cached, &[(atom, constraint.clone())]);
-        assert_eq!(added.is_some(), expected, "{constraint:?}");
-        assert_eq!(builder.build().plans.len(), usize::from(expected));
+        let found = db
+            .new_rule_set()
+            .may_match(&query, &[(0, constraint.clone())]);
+        assert_eq!(found, expected, "{constraint:?}");
     };
     check(&mut db, since(11), true);
     check(&mut db, since(12), false);

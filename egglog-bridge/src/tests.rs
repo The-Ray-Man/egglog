@@ -19,8 +19,8 @@ use num_rational::Rational64;
 use once_cell::sync::Lazy;
 
 use crate::{
-    ColumnTy, DefaultVal, EGraph, FunctionConfig, FunctionId, MergeFn, QueryEntry, add_expressions,
-    define_rule,
+    ColumnTy, DefaultVal, EGraph, FunctionConfig, FunctionId, MergeFn, QueryEntry, RuleId,
+    add_expressions, define_rule,
 };
 
 /// Run a simple associativity/commutativity test.
@@ -916,6 +916,197 @@ fn snapshot_query_keeps_rows_rules_and_run_history_independent() {
         assert!(egraph.run_rules(&[copy_input], None).unwrap().changed());
         assert_eq!(egraph.lookup_id(output, &[five]), Some(five));
         assert_eq!(snapshot.lookup_id(output, &[five]), None);
+    }
+}
+
+/// `out(x, z) :- first(x, y), second(y, z)`, over tables that start out empty.
+/// With `focus`, only new rows of that atom are matched.
+fn two_atom_join(egraph: &mut EGraph, focus: Option<usize>) -> ([FunctionId; 3], RuleId) {
+    let int_base = egraph.base_values_mut().register_type::<i64>();
+    let ty = ColumnTy::Base(int_base);
+    let tables = ["first", "second", "out"].map(|name| {
+        egraph.add_table(FunctionConfig {
+            schema: vec![ty; 2],
+            default: DefaultVal::Fail,
+            merge: MergeFn::AssertEq,
+            name: name.into(),
+            can_subsume: false,
+        })
+    });
+    let [first, second, out] = tables;
+    let mut rb = egraph.new_rule("join", true);
+    let [x, y, z]: [QueryEntry; 3] = std::array::from_fn(|_| rb.new_var(ty).into());
+    rb.query_table(first, &[x.clone(), y.clone()], None)
+        .unwrap();
+    rb.query_table(second, &[y, z.clone()], None).unwrap();
+    rb.set(out, &[x, z]);
+    if let Some(focus) = focus {
+        rb.set_focus(focus);
+    }
+    (tables, rb.build())
+}
+
+/// A run whose variants are all skipped still counts as a run, and a later match
+/// is found once, whichever atom its new row belongs to.
+#[test]
+fn skipped_variants_advance_the_run_history() {
+    let mut egraph = EGraph::default();
+    let ([first, second, out], join) = two_atom_join(&mut egraph, None);
+    let [a, b, c, d, e] = [1i64, 2, 3, 4, 5].map(|i| egraph.base_values_mut().get(i));
+    let run = |egraph: &mut EGraph| {
+        let report = egraph.run_rules(&[join], None).unwrap();
+        report.rule_set_report.num_matches("join")
+    };
+    // The first run, without any row and then without a match.
+    assert_eq!(run(&mut egraph), 0);
+    egraph.add_values([(first, vec![a, b]), (second, vec![c, d])]);
+    assert_eq!(run(&mut egraph), 0);
+    // An old row of `first` with a new one of `second`, and the other way around.
+    egraph.add_values([(second, vec![b, c])]);
+    assert_eq!(run(&mut egraph), 1);
+    assert_eq!(egraph.lookup_id(out, &[a]), Some(c));
+    assert_eq!(run(&mut egraph), 0);
+    egraph.add_values([(first, vec![d, c])]);
+    assert_eq!(run(&mut egraph), 1);
+    assert_eq!(egraph.lookup_id(out, &[d]), Some(d));
+    // Two new rows are one match, not one for each focus or mention of the rule.
+    egraph.add_values([(first, vec![e, e]), (second, vec![e, a])]);
+    let report = egraph.run_rules(&[join, join], None).unwrap();
+    assert_eq!(report.rule_set_report.num_matches("join"), 1);
+    assert_eq!(run(&mut egraph), 0);
+}
+
+#[test]
+fn first_run_matches_rows_older_than_the_rule_run() {
+    let mut egraph = EGraph::default();
+    let ([first, second, _], join) = two_atom_join(&mut egraph, None);
+    let [a, b, c] = [1i64, 2, 3].map(|i| egraph.base_values_mut().get(i));
+    egraph.add_values([(first, vec![a, b])]);
+    egraph.add_values([(second, vec![b, c])]);
+    let report = egraph.run_rules(&[join], None).unwrap();
+    assert_eq!(report.rule_set_report.num_matches("join"), 1);
+    assert!(!egraph.run_rules(&[join], None).unwrap().changed());
+}
+
+#[test]
+fn sole_focus_matches_only_new_rows_of_its_atom() {
+    let mut egraph = EGraph::default();
+    let ([first, second, out], join) = two_atom_join(&mut egraph, Some(1));
+    let [a, b, c, d] = [1i64, 2, 3, 4].map(|i| egraph.base_values_mut().get(i));
+    let run = |egraph: &mut EGraph| egraph.run_rules(&[join], None).unwrap().changed();
+    egraph.add_values([(second, vec![b, c])]);
+    assert!(!run(&mut egraph));
+    egraph.add_values([(first, vec![a, b])]);
+    assert!(!run(&mut egraph));
+    // New rows of both atoms. The earlier atom is not restricted to its old rows.
+    egraph.add_values([(first, vec![b, d]), (second, vec![d, a])]);
+    assert!(run(&mut egraph));
+    assert_eq!(egraph.lookup_id(out, &[b]), Some(a));
+    assert_eq!(egraph.lookup_id(out, &[a]), None);
+}
+
+/// The run history of a clone is its own, also for rules that no graph has planned yet.
+#[test]
+fn clones_taken_before_planning_run_independently() {
+    let mut egraph = EGraph::default();
+    let ([first, second, out], join) = two_atom_join(&mut egraph, None);
+    let values = [1i64, 2, 3].map(|i| egraph.base_values_mut().get(i));
+    let mut clones = [egraph.clone(), egraph.clone(), egraph];
+    // Only the first clone has a match in the first round.
+    let [a, b, c] = values;
+    clones[0].add_values([(first, vec![a, b]), (second, vec![b, c])]);
+    clones[1].add_values([(first, vec![a, b])]);
+    for (egraph, matched) in clones.iter_mut().zip([true, false, false]) {
+        assert_eq!(egraph.run_rules(&[join], None).unwrap().changed(), matched);
+    }
+    clones[1].add_values([(second, vec![b, a])]);
+    clones[2].add_values([(first, vec![a, c]), (second, vec![c, b])]);
+    for (egraph, matched) in clones.iter_mut().zip([false, true, true]) {
+        assert_eq!(egraph.run_rules(&[join], None).unwrap().changed(), matched);
+    }
+    for (egraph, expected) in clones.iter().zip([c, a, b]) {
+        assert_eq!(egraph.lookup_id(out, &[a]), Some(expected));
+    }
+}
+
+/// Clones share the plans of the rules they have in common, whichever of them builds
+/// a plan first, also after they have added tables and rules of their own.
+#[test]
+fn clones_share_plans_built_after_cloning() {
+    fn add_table(egraph: &mut EGraph, name: &str) -> FunctionId {
+        egraph.add_table(FunctionConfig {
+            schema: vec![ColumnTy::Id; 3],
+            default: DefaultVal::FreshId,
+            merge: MergeFn::UnionId,
+            name: name.into(),
+            can_subsume: false,
+        })
+    }
+    // out(x, z) :- edge(x, y), edge(y, z), edge(z, x), with the columns of `edge` in
+    // the order `cols`, so that each rule needs other indexes below the same rows.
+    fn add_rule(
+        egraph: &mut EGraph,
+        edge: FunctionId,
+        out: FunctionId,
+        cols: [usize; 2],
+    ) -> RuleId {
+        let mut rb = egraph.new_rule("triangle", true);
+        let vars: [QueryEntry; 3] = std::array::from_fn(|_| rb.new_var(ColumnTy::Id).into());
+        for i in 0..3 {
+            let ends = [vars[i].clone(), vars[(i + 1) % 3].clone()];
+            let id = rb.new_var(ColumnTy::Id).into();
+            let row = [ends[cols[0]].clone(), ends[cols[1]].clone(), id];
+            rb.query_table(edge, &row, None).unwrap();
+        }
+        let id = rb.new_var(ColumnTy::Id).into();
+        rb.query_table(edge, &[vars[0].clone(), vars[1].clone(), id], None)
+            .unwrap();
+        rb.lookup(out, &[vars[0].clone(), vars[2].clone()], String::new);
+        rb.build()
+    }
+    fn run(mut egraph: EGraph, edge: FunctionId, mut rules: Vec<RuleId>, own_rule: usize) -> usize {
+        if own_rule > 0 {
+            for i in 0..own_rule {
+                add_table(&mut egraph, &format!("padding{i}"));
+            }
+            let own = add_table(&mut egraph, "own");
+            rules.push(add_rule(
+                &mut egraph,
+                edge,
+                own,
+                [own_rule % 2, 1 - own_rule % 2],
+            ));
+            rules.push(add_rule(&mut egraph, own, edge, [0, 1]));
+        }
+        let nodes: Vec<_> = (0..12).map(|_| egraph.fresh_id()).collect();
+        for step in [1, 2, 9] {
+            for (i, node) in nodes.iter().enumerate() {
+                egraph.add_term(edge, &[*node, nodes[(i + step) % nodes.len()]]);
+            }
+            egraph.run_rules(&rules, None).unwrap();
+        }
+        rules.iter().for_each(|rule| egraph.free_rule(*rule));
+        egraph.table_size(edge)
+    }
+    let base = || {
+        let mut egraph = EGraph::default();
+        let [edge, out] = ["edge", "out"].map(|name| add_table(&mut egraph, name));
+        let rules = [[0, 1], [1, 0]].map(|cols| add_rule(&mut egraph, edge, out, cols));
+        (egraph, edge, rules.to_vec())
+    };
+    // Every clone does what a graph with plans of its own does.
+    let expected: Vec<_> = (0..4)
+        .map(|own_rule| {
+            let (egraph, edge, rules) = base();
+            run(egraph, edge, rules, own_rule)
+        })
+        .collect();
+    let (egraph, edge, rules) = base();
+    for (own_rule, expected) in expected.iter().enumerate() {
+        assert_eq!(
+            run(egraph.clone(), edge, rules.clone(), own_rule),
+            *expected
+        );
     }
 }
 

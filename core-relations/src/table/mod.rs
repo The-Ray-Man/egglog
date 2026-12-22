@@ -1113,7 +1113,8 @@ impl SortedWritesTable {
         }
     }
 
-    fn get_if(&self, cs: &[Constraint], row: RowId) -> Option<&[Value]> {
+    /// The row with this id, if it is live and satisfies `cs`.
+    pub(crate) fn get_if(&self, cs: &[Constraint], row: RowId) -> Option<&[Value]> {
         let row = self.data.get_row(row)?;
         if Self::eval_constraints(cs, row) {
             Some(row)

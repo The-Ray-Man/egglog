@@ -2,7 +2,7 @@
 use std::{
     mem,
     sync::{
-        Arc,
+        Arc, RwLock,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -179,29 +179,40 @@ pub struct TableInfo {
     pub(crate) column_indexes: IndexCatalog<(ColumnId, SmallVec<[Constraint; 2]>), HashColumnIndex>,
     /// Every way a built plan indexes rows below this table's shared trie
     /// nodes, interned in plan-build order; see [`FamilyId`].
-    successor_families: HashMap<SuccessorSig, FamilyId>,
+    ///
+    /// Clones of the table share this and only ever add to it, so an id means the
+    /// same in all of them and a plan built for one is valid for the others.
+    successor_families: Arc<RwLock<HashMap<SuccessorSig, FamilyId>>>,
+    /// How many of those families the current run provides for. A copy, because a
+    /// clone on another thread can add families in the middle of the run.
+    families_in_run: usize,
 }
 
 impl TableInfo {
     /// Intern the family that indexes `column` after applying `constraints`.
-    fn successor_family(&mut self, column: ColumnId, constraints: &[Constraint]) -> FamilyId {
-        let next = FamilyId::from_usize(self.successor_families.len());
-        *self
-            .successor_families
+    fn successor_family(&self, column: ColumnId, constraints: &[Constraint]) -> FamilyId {
+        let mut families = self.successor_families.write().unwrap();
+        let next = FamilyId::from_usize(families.len());
+        *families
             .entry((column, canonical_constraints(constraints)))
             .or_insert(next)
     }
 
+    /// Provide for every family interned so far in the run about to start. The plans
+    /// of the run are built, so that includes all of theirs.
+    pub(crate) fn fix_families(&mut self) {
+        self.families_in_run = self.successor_families.read().unwrap().len();
+    }
+
     /// The child storage of every trie node shared below this table's roots:
     /// one family per interned successor, or a leaf if no plan indexes below
-    /// them. Plans are built before a rule set runs, so the count is fixed for
-    /// the whole run.
+    /// them. The same for the whole run, see [`TableInfo::fix_families`].
     pub(crate) fn shared_child_shape(&self) -> ChildShape {
-        if self.successor_families.is_empty() {
+        if self.families_in_run == 0 {
             ChildShape::Leaf
         } else {
             ChildShape::Dynamic {
-                families: self.successor_families.len(),
+                families: self.families_in_run,
             }
         }
     }
@@ -247,7 +258,8 @@ impl Clone for TableInfo {
             table: self.table.dyn_clone(),
             indexes: deep_clone_map(&self.indexes, self.table.as_ref()),
             column_indexes: deep_clone_map(&self.column_indexes, self.table.as_ref()),
-            successor_families: self.successor_families.clone(),
+            successor_families: Arc::clone(&self.successor_families),
+            families_in_run: self.families_in_run,
         }
     }
 }
@@ -889,7 +901,8 @@ impl Database {
             table,
             indexes: IndexCatalog::new(),
             column_indexes: IndexCatalog::new(),
-            successor_families: HashMap::default(),
+            successor_families: Default::default(),
+            families_in_run: 0,
         });
         self.deps.add_table(res, read_deps, write_deps);
         res
@@ -1050,7 +1063,7 @@ impl Database {
         plan.for_each_stages_mut(|stages| {
             let mut families = Vec::new();
             stages.for_each_indexed_access(|atom, columns, constraints| {
-                let info = &mut self.tables[atoms[atom].table];
+                let info = &self.tables[atoms[atom].table];
                 let mut access = AccessFamilies::new();
                 access.push(info.successor_family(columns[0], constraints));
                 access.extend(
