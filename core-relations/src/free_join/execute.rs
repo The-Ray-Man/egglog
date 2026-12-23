@@ -172,7 +172,7 @@ impl Database {
         report_level: ReportLevel,
         context: ExternalContext<'_>,
     ) -> RuleSetReport {
-        if rule_set.plans.is_empty() {
+        if rule_set.plans.is_empty() && rule_set.matched.is_empty() {
             return RuleSetReport::default();
         }
         for (plan, _, _) in rule_set.plans.values() {
@@ -205,6 +205,9 @@ impl Database {
         // let mut rule_reports: HashMap<String, Vec<RuleReport>>;
         let mut rule_reports: HashMap<Arc<str>, Vec<RuleReport>>;
         let exec_state = ExecutionState::new(self.read_only_view_with(context), Default::default());
+        // For the last batches of the plans and for the matched rules, so that these agree on
+        // the ids of new terms.
+        let mut action_state = exec_state.clone();
         if parallelize_db_level_op(self.total_size_estimate) {
             let dash_rule_reports: Arc<DashMap<Arc<str>, Vec<RuleReport>>> =
                 Arc::new(DashMap::default());
@@ -508,8 +511,27 @@ impl Database {
                     num_matches: usize::MAX,
                 });
             }
-            action_buf.flush(&mut exec_state.clone());
+            action_buf.flush(&mut action_state);
         }
+
+        // After the plans, because an action that stops the run would keep them from finding
+        // their matches.
+        for (action, desc, matches) in &rule_set.matched {
+            let timer = Instant::now();
+            let info = &rule_set.actions[*action];
+            let mut bindings = Bindings::of_matches(matches, &info.used_vars);
+            let num_matches = action_state.run_instrs(&info.instrs, &mut bindings);
+            rule_reports
+                .entry(desc.clone())
+                .or_default()
+                .push(RuleReport {
+                    plan: None,
+                    search_and_apply_time: timer.elapsed(),
+                    num_matches,
+                });
+        }
+        // Its updates are staged when it is dropped.
+        drop(action_state);
 
         for (plan, desc, _symbol_map) in rule_set.plans.values() {
             let reports = rule_reports.get_mut(desc).unwrap();

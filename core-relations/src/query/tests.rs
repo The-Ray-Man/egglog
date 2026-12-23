@@ -205,10 +205,10 @@ fn table_rows(db: &Database, table: TableId) -> Vec<Vec<crate::Value>> {
     rows
 }
 
-/// A query may match exactly when a row it is restricted to has the atom's
+/// A query over one atom matches exactly when a row it is restricted to has the atom's
 /// constants, also once the table's row ids have changed.
 #[test]
-fn may_match_needs_a_new_row_with_the_constants_of_its_atom() {
+fn a_match_needs_a_new_row_with_the_constants_of_its_atom() {
     let mut db = Database::default();
     let table = add_table(&mut db, 2);
     let [x, ts] = [0, 1].map(|i| Variable::from_usize(i).into());
@@ -223,10 +223,11 @@ fn may_match_needs_a_new_row_with_the_constants_of_its_atom() {
     };
     // Rows are `(i, i % 2, i)`, so the rows with constant 1 are the odd ones.
     let check = |db: &mut Database, constraint: Constraint, expected: bool| {
-        let found = db
-            .new_rule_set()
-            .may_match(&query, &[(0, constraint.clone())]);
-        assert_eq!(found, expected, "{constraint:?}");
+        let mut builder = db.new_rule_set();
+        let may = builder.may_have_row(&query, 0, &constraint);
+        assert_eq!(may, expected, "{constraint:?}");
+        let found = builder.search(&query, &[(0, constraint.clone())]);
+        assert_eq!(!matches!(found, Search::Empty), expected, "{constraint:?}");
     };
     check(&mut db, since(11), true);
     check(&mut db, since(12), false);

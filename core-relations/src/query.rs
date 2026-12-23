@@ -27,7 +27,7 @@ mod search;
 mod tests;
 
 use search::ColumnIndexes;
-pub use search::QueryShape;
+pub use search::{Matches, QueryShape, Search};
 
 define_id!(pub RuleId, u32, "An identifier for a rule in a rule set");
 
@@ -70,6 +70,8 @@ pub struct RuleSet {
     /// complex.
     pub(crate) plans: IdVec<RuleId, (Plan, Arc<str> /* description */, SymbolMap)>,
     pub(crate) actions: DenseIdMap<ActionId, ActionInfo>,
+    /// The rules added by [`RuleSetBuilder::add_matches`], with their description.
+    pub(crate) matched: Vec<(ActionId, Arc<str>, Matches)>,
 }
 
 impl RuleSet {
@@ -112,7 +114,7 @@ pub struct RuleSetBuilder<'outer> {
     column_indexes: ColumnIndexes,
     /// The last question to [`RuleSetBuilder::may_have_row`] on each table, and its
     /// answer. Valid for as long as `header_cache` is.
-    last_row_check: DenseIdMap<TableId, (Constraint, bool)>,
+    last_row_check: DenseIdMap<TableId, search::NewRows>,
 }
 
 struct CachedHeaderConstraints {
@@ -287,8 +289,8 @@ impl<'outer> RuleSetBuilder<'outer> {
     /// The primary use-case is seminaive evaluation: an egglog rule is compiled
     /// once into a [`CachedPlan`] and then added to a fresh [`RuleSet`] each
     /// iteration with timestamp constraints (e.g. `GeConst` on the focus atom)
-    /// that select only new tuples. [`RuleSetBuilder::may_match`] tells beforehand,
-    /// and without a plan, for most queries that turn out to have no match.
+    /// that select only new tuples. [`RuleSetBuilder::search`] answers
+    /// most queries with few matches or none beforehand, and without a plan.
     pub fn add_rule_from_cached_plan(
         &mut self,
         cached: &CachedPlan,
@@ -306,6 +308,22 @@ impl<'outer> RuleSetBuilder<'outer> {
                 .plans
                 .push((plan, cached.desc.clone(), cached.symbol_map.clone())),
         )
+    }
+
+    /// Add a rule whose `matches` [`RuleSetBuilder::search`] has found already, so that
+    /// only the action of `cached` is left to run. No table may change in between.
+    ///
+    /// The action runs for every choice of rows. A plan may instead run it once for rows
+    /// that differ only in variables that neither the action nor another atom uses, and
+    /// then reports fewer matches.
+    ///
+    /// The variables of the searched [`QueryShape`] must have the same indexes as those of
+    /// the query that `cached` is the plan of.
+    pub fn add_matches(&mut self, cached: &CachedPlan, matches: Matches) {
+        let action = self.rule_set.actions.push(cached.actions.clone());
+        self.rule_set
+            .matched
+            .push((action, cached.desc.clone(), matches));
     }
 
     /// Build the ruleset.

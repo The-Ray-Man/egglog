@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use crate::core_relations;
 use crate::core_relations::{
-    ColumnId, Constraint, CounterId, ExternalFunctionId, PlanStrategy, QueryBuilder, QueryShape,
-    RuleBuilder as CoreRuleBuilder, RuleSetBuilder, TableId, Value, WriteVal,
+    ColumnId, Constraint, CounterId, ExternalFunctionId, Matches, PlanStrategy, QueryBuilder,
+    QueryShape, RuleBuilder as CoreRuleBuilder, RuleSetBuilder, Search, TableId, Value, WriteVal,
 };
 use crate::numeric_id::{DenseIdMap, NumericId, define_id};
 use anyhow::Context;
@@ -722,6 +722,12 @@ impl Query {
                 Some(name) => qb.new_var_named(name),
                 None => qb.new_var(),
             };
+            // `Query::shape` relies on it.
+            assert_eq!(
+                new_var.index(),
+                var.index(),
+                "variables are numbered densely"
+            );
             inner.mapping.insert(var, DstVar::Var(new_var));
         }
         (qb, inner)
@@ -775,19 +781,24 @@ impl Query {
         QueryShape::new(atoms)
     }
 
-    /// The variants of this query to run, given that it last ran at `mid_ts`: those
-    /// that seminaive evaluation asks for, less those found to have no match.
+    /// What is left to run of this query, given that it last ran at `mid_ts`: the
+    /// variants that seminaive evaluation asks for, less those found to have no match.
     pub(crate) fn live_variants(
         &self,
         rsb: &mut RuleSetBuilder,
         mid_ts: Timestamp,
         shape: &QueryShape,
-    ) -> SmallVec<[Variant; 1]> {
+    ) -> SmallVec<[LiveVariant; 1]> {
         let mut live = SmallVec::new();
+        let mut add = |rsb: &mut RuleSetBuilder, variant: Variant| {
+            live.extend(match rsb.search(shape, &variant) {
+                Search::Empty => None,
+                Search::All(matches) => Some(LiveVariant::Matched(matches)),
+                Search::Unfinished => Some(LiveVariant::Planned(variant)),
+            });
+        };
         if !self.seminaive || (self.atoms.is_empty() && mid_ts == Timestamp::new(0)) {
-            if rsb.may_match(shape, &[]) {
-                live.push(Variant::new());
-            }
+            add(rsb, Variant::new());
             return live;
         }
         // The semi-naive set of queries has N variants of the rule, each with a different
@@ -807,8 +818,9 @@ impl Query {
         for focus in foci {
             let col = ts_col(focus);
             let new = Constraint::GeConst { col, val };
-            // Most of the time, there is nothing new in the whole table.
-            if !rsb.may_have_row(self.atoms[focus].0, &new) {
+            // Most of the time, there is nothing new in the whole table, or nothing with
+            // the constants of the atom.
+            if !rsb.may_have_row(shape, focus, &new) {
                 continue;
             }
             let mut variant = Variant::new();
@@ -819,24 +831,41 @@ impl Query {
                     (atom, Constraint::LtConst { col, val })
                 }));
             }
-            if rsb.may_match(shape, &variant) {
-                live.push(variant);
-            }
+            add(rsb, variant);
         }
         live
     }
 }
 
 /// The constraints that a variant of a query adds, each to the atom at that position.
-pub(crate) type Variant = SmallVec<[(usize, Constraint); 2]>;
+type Variant = SmallVec<[(usize, Constraint); 2]>;
+
+/// A variant of a query that may have a match.
+pub(crate) enum LiveVariant {
+    /// These are all its matches.
+    Matched(Matches),
+    /// Its matches are still to be found, by the plan.
+    Planned(Variant),
+}
 
 impl CachedPlanInfo {
     /// Add `variants` of the planned query to `rsb`.
     ///
     /// A [`CachedPlanInfo`] is a compiled RHS and partial LHS for an egglog rule. All
     /// variants of the rule reuse it and only differ in the constraints on top.
-    pub(crate) fn add_variants(&self, rsb: &mut RuleSetBuilder, variants: &[Variant]) {
+    pub(crate) fn add_variants(
+        &self,
+        rsb: &mut RuleSetBuilder,
+        variants: SmallVec<[LiveVariant; 1]>,
+    ) {
         for variant in variants {
+            let variant = match variant {
+                LiveVariant::Matched(matches) => {
+                    rsb.add_matches(&self.plan, matches);
+                    continue;
+                }
+                LiveVariant::Planned(variant) => variant,
+            };
             let constraints: SmallVec<[_; 2]> = variant
                 .iter()
                 .map(|(atom, constraint)| (self.atom_mapping[*atom], constraint.clone()))
