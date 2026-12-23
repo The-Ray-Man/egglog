@@ -281,6 +281,14 @@ pub struct SortedWritesTable {
 
 impl Clone for SortedWritesTable {
     fn clone(&self) -> SortedWritesTable {
+        // An index with none of the current rows, such as one from before they were renumbered, is
+        // built from scratch anyway.
+        let rows = self.data.next_row().index();
+        let rebuild_index = if self.rebuild_index.stale_rows(self.version()) < rows {
+            self.rebuild_index.clone()
+        } else {
+            Index::new(self.to_rebuild.clone(), ColumnIndex::new())
+        };
         SortedWritesTable {
             generation: self.generation,
             data: self.data.clone(),
@@ -292,8 +300,9 @@ impl Clone for SortedWritesTable {
             pending_state: Arc::new(self.pending_state.deep_copy()),
             merge: self.merge.clone(),
             to_rebuild: self.to_rebuild.clone(),
-            rebuild_index: Index::new(self.to_rebuild.clone(), ColumnIndex::new()),
-            subset_tracker: Default::default(),
+            rebuild_index,
+            subset_tracker: self.subset_tracker.clone(),
+            // It pays for one index, not for one in every clone.
             full_scan_credit: 0,
         }
     }
@@ -418,6 +427,10 @@ impl Table for SortedWritesTable {
         exec_state: &mut ExecutionState,
     ) -> bool {
         self.do_rebuild(table_id, table, next_ts, exec_state)
+    }
+
+    fn has_stale_ids(&self, table: &crate::WrappedTable) -> bool {
+        self.any_stale_id(table)
     }
 
     fn refresh_rows_for_values(&mut self, dirty_ids: &[Value], next_ts: Value) -> bool {

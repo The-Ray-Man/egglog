@@ -2,6 +2,7 @@
 
 ## [Unreleased] - ReleaseDate
 
+- A clone of an `EGraph` keeps the rebuild state of its tables: which unions they have handled, and their reverse index if it is still of use. Its first rebuilds are incremental like those of the original, instead of scanning whole tables. This helps programs that clone e-graphs often, for example with `push` and `pop`.
 - A rule variant with few matches runs without a plan. The search that looks for a match before a plan is assembled now goes on to find all of them, and if it gets to the end, only the action of the rule is left to run. The run report has no plan for such a variant, and may count more matches when a variable is used only once. Variants whose atom has constants that no new row has are skipped before the search.
 - Rebuilding stops after a pass over the tables that made no new union, instead of after one that changed no row, unless a merge function looks up other tables.
 - Seminaive evaluation looks for a match of a rule variant with a short search over the column indexes, before it plans the rule or assembles a plan for the variant. A variant without a match is skipped. Previously this only happened when one of its atoms had no rows. Clones of an `EGraph` also share the plans of their common rules when those are built after cloning. This helps programs with many rules of which few match in an iteration, and programs that clone e-graphs often.
