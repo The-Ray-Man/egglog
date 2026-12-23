@@ -868,6 +868,15 @@ impl EGraph {
                 let settled =
                     !merges_read_tables && self.db.get_table(self.uf_table).len() == unions;
                 if (settled || !table_rebuild) && !refreshed_rows && !container_rebuild.changed() {
+                    // A row left stale would stay so: the next rebuild, here or in a clone, only
+                    // looks for the ids of unions made after this one.
+                    debug_assert!(
+                        !(tables.iter()).any(|table| {
+                            let uf = self.db.get_table(self.uf_table);
+                            self.db.get_table(*table).has_stale_ids(uf)
+                        }),
+                        "rebuilding has ended, but a row has an id that is not a root"
+                    );
                     break;
                 }
             }

@@ -1,0 +1,26 @@
+; The copy of the e-graph that `push` makes and `pop` restores continues the incremental rebuilds of
+; its original.
+(datatype N (Num i64) (S N))
+(relation upto (i64))
+(rule ((upto n) (< n 500)) ((upto (+ n 1)) (S (Num n))))
+(upto 0)
+(run 500)
+
+; Enough rebuilds, each after a single union, for the index of values to be worth it.
+(relation paired (i64))
+(rule ((paired n) (< n 40)) ((paired (+ n 2)) (union (Num n) (Num (+ n 1)))))
+(paired 0)
+(run 20)
+(check (= (S (Num 38)) (S (Num 39))))
+
+(push)
+(union (Num 40) (Num 41))
+(run 1)
+(check (= (S (Num 38)) (S (Num 39))))
+(check (= (S (Num 40)) (S (Num 41))))
+(pop)
+
+(union (Num 42) (Num 43))
+(run 1)
+(check (= (S (Num 42)) (S (Num 43))))
+(fail (check (= (S (Num 40)) (S (Num 41)))))

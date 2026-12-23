@@ -75,6 +75,18 @@ impl SortedWritesTable {
         }
     }
 
+    pub(super) fn any_stale_id(&self, table: &WrappedTable) -> bool {
+        let Some(rebuilder) = table.rebuilder(&self.to_rebuild) else {
+            return false;
+        };
+        (0..self.data.next_row().index())
+            .filter_map(|row| self.data.get_row(RowId::from_usize(row)))
+            .any(|row| {
+                let mut ids = self.to_rebuild.iter().map(|col| row[col.index()]);
+                ids.any(|id| rebuilder.rebuild_val(id) != id)
+            })
+    }
+
     pub(super) fn refresh_rows_for_values(&mut self, dirty_ids: &[Value], next_ts: Value) -> bool {
         if dirty_ids.is_empty() || self.to_rebuild.is_empty() {
             return false;
@@ -352,6 +364,11 @@ fn incremental_rebuild(dirty: usize, stale: usize, rows: usize, credit: &mut usi
 
 #[cfg(test)]
 mod tests {
+    use crate::{
+        ColumnId, TableId, WrappedTable, numeric_id::NumericId, table::SortedWritesTable,
+        table_shortcuts::v, table_spec::Table, uf::DisplacedTable,
+    };
+
     use super::rebuild_partition_size;
 
     #[test]
@@ -359,5 +376,60 @@ mod tests {
         assert_eq!(rebuild_partition_size(0, 0, 256), 256);
         assert_eq!(rebuild_partition_size(1_000, 4, 256), 256);
         assert_eq!(rebuild_partition_size(4_096, 3, 256), 1_366);
+    }
+
+    #[test]
+    fn clone_continues_the_rebuild_of_its_original() {
+        empty_execution_state!(e);
+        let uf_id = TableId::new(0);
+        let union = |uf: &mut WrappedTable, e: &mut _, a: usize, b: usize| {
+            uf.new_buffer().stage_insert(&[v(a), v(b), v(0)]);
+            uf.merge(e);
+        };
+        let rebuild = |table: &mut SortedWritesTable, uf: &WrappedTable, e: &mut _, ts: usize| {
+            let changed = table.do_rebuild(uf_id, uf, v(ts), e);
+            table.merge(e);
+            changed
+        };
+
+        // Enough rows for an incremental rebuild: `key -> id`, one id per row.
+        let mut table = SortedWritesTable::new(
+            1,
+            3,
+            ColumnId::new(2),
+            vec![ColumnId::new(1)],
+            Box::new(|_, _, new, out| {
+                out.extend_from_slice(new);
+                true
+            }),
+        );
+        let mut rows = table.new_buffer();
+        (0..500).for_each(|i| rows.stage_insert(&[v(i), v(1000 + i), v(0)]));
+        drop(rows);
+        table.merge(&mut e);
+
+        let mut uf = WrappedTable::new(DisplacedTable::default());
+        union(&mut uf, &mut e, 1000, 1001);
+        assert!(rebuild(&mut table, &uf, &mut e, 1));
+        table.refresh_rebuild_index();
+
+        // Nothing happened since, so there is nothing for the clone to look at.
+        let mut cloned = table.clone();
+        assert_eq!(cloned.rebuild_index.stale_rows(cloned.version()), 0);
+        let mut tracker = cloned.subset_tracker.clone();
+        assert_eq!(tracker.recent_updates(uf_id, &uf).size(), 0);
+
+        // From here on both see the next union, and rebuild the same row.
+        union(&mut uf, &mut e, 1002, 1003);
+        for table in [&mut table, &mut cloned] {
+            assert!(table.has_stale_ids(&uf));
+            assert!(rebuild(table, &uf, &mut e, 2));
+            assert!(!table.has_stale_ids(&uf));
+            assert_eq!(table.len(), 500);
+            let ids = |key| table.get_row(&[v(key)]).unwrap().vals[1];
+            assert_eq!(ids(0), ids(1));
+            assert_eq!(ids(2), ids(3));
+            assert_ne!(ids(1), ids(2));
+        }
     }
 }

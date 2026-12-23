@@ -185,6 +185,12 @@ pub trait Table: Any + Send + Sync {
         false
     }
 
+    /// Whether [`Table::apply_rebuild`] has left a row behind that it should replace. This looks at
+    /// every row, whichever of them the rebuild has looked at, so it is only meant for assertions.
+    fn has_stale_ids(&self, _table: &WrappedTable) -> bool {
+        false
+    }
+
     /// Refresh rows whose rebuildable columns mention one of `dirty_ids` by re-inserting the same
     /// logical row with a fresh timestamp.
     ///

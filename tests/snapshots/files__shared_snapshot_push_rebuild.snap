@@ -1,0 +1,8 @@
+---
+source: tests/files.rs
+expression: snapshot_content_across_treatments
+---
+((Num 500)
+ (S 479)
+ (paired 21)
+ (upto 501))
