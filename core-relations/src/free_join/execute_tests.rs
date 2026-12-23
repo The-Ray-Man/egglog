@@ -436,6 +436,32 @@ fn materialized_full_and_key_only_morsels_preserve_rejected_frames_and_join_tail
     }
 }
 
+/// Clones of a table give a successor family the same id. One that is added in the
+/// middle of a run of another clone does not change the shape of that run.
+#[test]
+fn clones_share_successor_families_between_runs() {
+    let mut db = crate::free_join::Database::new();
+    let table = db.add_table(
+        crate::table_shortcuts::TimestampedTable::new(2, 2, Box::new(|_, _, _, _| false)),
+        std::iter::empty(),
+        std::iter::empty(),
+    );
+    let mut clone = db.clone();
+    let (info, clone) = (&mut db.tables[table], &mut clone.tables[table]);
+    let first = clone.successor_family(ColumnId::new(0), &[]);
+    let second = info.successor_family(ColumnId::new(1), &[]);
+    assert_ne!(first, second);
+    assert_eq!(info.successor_family(ColumnId::new(0), &[]), first);
+    info.fix_families();
+    let shape = info.shared_child_shape();
+    assert_eq!(shape, ChildShape::Dynamic { families: 2 });
+    clone.successor_family(ColumnId::new(2), &[]);
+    assert_eq!(info.shared_child_shape(), shape);
+    info.fix_families();
+    let shape = info.shared_child_shape();
+    assert_eq!(shape, ChildShape::Dynamic { families: 3 });
+}
+
 #[test]
 fn fused_intersect_mat_fast_paths_and_value_rollback() {
     use super::{InPlaceMaterializer, JoinState, MatSpec};
@@ -651,7 +677,7 @@ fn shared_packed_root_keys_are_canonical_and_single_flight() {
     let reversed_family = info.successor_family(ColumnId::new(0), &[upper.clone(), lower.clone()]);
     let other_column = info.successor_family(ColumnId::new(1), &[lower.clone(), upper]);
     let other_constraints = info.successor_family(ColumnId::new(0), &[lower]);
-    let family_count = info.successor_families.len();
+    let family_count = info.successor_families.read().unwrap().len();
     assert_eq!(family, reversed_family);
     let forward = root.packed_root_slot(family, family_count).unwrap();
     let reversed = root

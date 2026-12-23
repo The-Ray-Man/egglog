@@ -52,8 +52,8 @@ before projecting it.
 
 Two plans that descend from the same shared node with the same family build
 the same child index, so the child is published once per family. Family ids
-are dense per table and are interned by the table when a plan is built, so a
-run sees a fixed family count (see `TableInfo::shared_child_shape`)."#
+are dense per table and are interned by the table when a plan is built. A run
+sees a fixed family count (see `TableInfo::fix_families`)."#
 );
 
 /// The families of every column of one indexed access: `[0]` indexes the

@@ -13,7 +13,7 @@ use std::{
     hash::Hash,
     iter, mem,
     ops::{Index, IndexMut},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use crate::core_relations::{
@@ -1181,7 +1181,10 @@ impl EGraph {
 struct RuleInfo {
     last_run_at: Timestamp,
     query: Arc<rule::Query>,
-    cached_plan: Option<CachedPlanInfo>,
+    shape: Arc<core_relations::QueryShape>,
+    /// Built when the rule first may have a match, in this graph or in a clone made
+    /// after the rule was added. A short-lived clone thus does not plan in vain.
+    cached_plan: Arc<OnceLock<CachedPlanInfo>>,
     desc: Arc<str>,
 }
 
@@ -1731,19 +1734,41 @@ fn run_rules_impl(
     report_level: ReportLevel,
     context: ExternalContext<'_>,
 ) -> Result<RuleSetReport> {
-    for rule in rules {
-        let info = &mut rule_info[*rule];
-        if info.cached_plan.is_none() {
-            info.cached_plan = Some(info.query.build_cached_plan(db, &info.desc)?);
-        }
-    }
+    // Most variants have no match. Find those first, to only plan and assemble the rest.
+    let mut live = Vec::new();
     let mut rsb = db.new_rule_set();
     for rule in rules {
         let info = &mut rule_info[*rule];
-        let cached_plan = info.cached_plan.as_ref().unwrap();
-        info.query
-            .add_rules_from_cached(&mut rsb, info.last_run_at, cached_plan);
+        let variants = info
+            .query
+            .live_variants(&mut rsb, info.last_run_at, &info.shape);
+        if !variants.is_empty() {
+            live.push((*rule, info.last_run_at, variants));
+        }
+        // At once, so that a rule listed twice does not run twice.
         info.last_run_at = next_ts;
+    }
+    drop(rsb);
+    let planned = live.iter().try_for_each(|(rule, ..)| -> Result<()> {
+        let info = &rule_info[*rule];
+        if info.cached_plan.get().is_none() {
+            let plan = info.query.build_cached_plan(db, &info.desc)?;
+            // A clone on another thread may have been faster. Its plan is as good.
+            let _ = info.cached_plan.set(plan);
+        }
+        Ok(())
+    });
+    if let Err(e) = planned {
+        // No rule has run.
+        for (rule, last_run_at, _) in live {
+            rule_info[rule].last_run_at = last_run_at;
+        }
+        return Err(e);
+    }
+    let mut rsb = db.new_rule_set();
+    for (rule, _, variants) in &live {
+        let cached_plan = rule_info[*rule].cached_plan.get().unwrap();
+        cached_plan.add_variants(&mut rsb, variants);
     }
     let ruleset = rsb.build();
     Ok(db.run_rule_set(&ruleset, report_level, context))
